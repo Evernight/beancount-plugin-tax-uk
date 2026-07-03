@@ -2,6 +2,8 @@
 Tests for the tax report generation functionality.
 """
 
+import datetime
+from decimal import Decimal
 import pytest
 import pandas as pd
 from pathlib import Path
@@ -10,6 +12,11 @@ from beancount_plugin_tax_uk.spreadsheet_writer import write_tax_report_spreadsh
 from beancount_plugin_tax_uk.calculate_tax import generate_tax_related_events
 from beancount_plugin_tax_uk.tax_report import generate_tax_report
 from beancount_plugin_tax_uk.rate_converter import BeancountRateConverter
+from beancount_plugin_tax_uk.models import (
+    TaxRelatedEvent,
+    TaxRelatedEventType,
+    AssetType,
+)
 import openpyxl
 from openpyxl.utils import get_column_letter
 
@@ -166,3 +173,87 @@ def test_tax_report(capture_output, tmp_path, test_files):
                 assert cell1.value == cell2.value, (
                     f"Spreadsheet mismatch at {get_column_letter(col)}{row}: {cell1.value} != {cell2.value}"
                 )
+
+@pytest.mark.parametrize(
+    "now_date, event_date, should_crash, expected_years",
+    [
+        pytest.param(
+            datetime.datetime(2026, 4, 5),
+            datetime.datetime(2026, 4, 5),
+            False,
+            [2025],
+            id="LastDayOfTaxYearReportsCurrentTaxYear",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 4, 5),
+            datetime.datetime(2026, 4, 6),
+            True,
+            [],
+            id="LastDayOfTaxYearExcludesNextTaxYear",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 4, 6),
+            datetime.datetime(2026, 4, 6),
+            False,
+            [2025, 2026],
+            id="FirstDayOfTaxYearReportsNewTaxYear",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 4, 6),
+            datetime.datetime(2027, 4, 6),
+            True,
+            [],
+            id="FirstDayOfTaxYearExcludesFutureTaxYear",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 5, 5),
+            datetime.datetime(2026, 5, 5),
+            False,
+            [2025, 2026],
+            id="DayLessThan6InLaterMonthReportsCurrentTaxYear",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 3, 10),
+            datetime.datetime(2026, 3, 10),
+            False,
+            [2025],
+            id="BeforeTaxYearEndReportsCurrentTaxYear",
+        ),
+        pytest.param(
+            datetime.datetime(2026, 3, 10),
+            datetime.datetime(2026, 4, 6),
+            True,
+            [],
+            id="BeforeTaxYearEndExcludesNextTaxYear",
+        ),
+    ],
+)
+def test_end_year_scenarios(mocker, now_date, event_date, should_crash, expected_years):
+    mock_datetime = mocker.Mock(wraps=datetime.datetime)
+    mock_datetime.now.return_value = now_date
+    mocker.patch("datetime.datetime", mock_datetime)
+
+    event = TaxRelatedEvent(
+        event_type=TaxRelatedEventType.BUY,
+        asset_type=AssetType.STOCKS,
+        timestamp=int(event_date.timestamp() * 1000),
+        asset="FOO",
+        quantity=Decimal(10),
+        price=Decimal(1.0),
+        platform="MockPlatform",
+        currency="GBP",
+        fee_value=Decimal(0),
+    )
+
+    if should_crash:
+        with pytest.raises(IndexError):
+            generate_tax_report(
+                entries=[], tax_related_events=[event], start_year=2025, end_year=None
+            )
+    else:
+        rows, tax_res, asset_type_mapping = generate_tax_report(
+            entries=[], tax_related_events=[event], start_year=2025, end_year=None
+        )
+        year_summaries = [r for r in rows if "Year (int)" in r]
+        years = [r["Year (int)"] for r in year_summaries]
+        assert years == expected_years
